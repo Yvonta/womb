@@ -11,6 +11,7 @@ The Yvonta's Body Factory web API server
 """
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import subprocess
@@ -115,6 +116,26 @@ def _require_safe_slug(value: str, field_name: str) -> str:
 
 
 app = FastAPI()
+
+# Allow your frontend origins (adjust for production domains/ports)
+allowed_origins = [
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://192.168.1.132:3000",
+    "http://192.168.1.132:5173",
+    # Or use ["*"] during local dev if you don't set allow_credentials=True
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,  # or ["*"] for open dev access without credentials
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Avatar-Id"],  # needed if JS reads your custom header
+)
 
 
 class AvatarRequest(BaseModel):
@@ -539,3 +560,127 @@ async def get_avatar_hair(avatar_id: str, hair_name: str):
         filename=f"{avatar_id}_{hair_name}.glb",
         media_type="model/gltf-binary",
     )
+
+
+# --- Separate wearables: shoes + glasses (hair/clothing above) -----------
+# Every wearable is its own GLB, fitted to the avatar's stored macros and
+# cached per avatar, so the app can swap hair / clothing / shoes / glasses
+# independently: load avatar.glb once, then replace only the wearable GLB.
+# All wearables share the avatar's 31-joint skeleton and bind pose.
+
+GLASSES_STYLES = [
+    "rectangular_black", "rectangular_brown", "rectangular_red",
+    "round_black", "round_tortoise", "sunglasses_black",
+]
+
+
+def _fit_wearable(avatar_id: str, item_name: str, kind: str, flag: str):
+    """Shared cached-fit logic for wearable endpoints (shoes/glasses).
+
+    Mirrors get_avatar_clothing/get_avatar_hair: first request for an
+    (avatar_id, item) pair runs Blender, later requests serve the cache.
+    """
+    avatar_id = _require_safe_slug(avatar_id, "avatar_id")
+    item_name = _require_safe_slug(item_name, f"{kind}_name")
+
+    avatar_dir = os.path.join(AVATAR_STORAGE_DIR, avatar_id)
+    macros_path = os.path.join(avatar_dir, "macros.json")
+    if not os.path.exists(macros_path):
+        raise HTTPException(
+            status_code=404,
+            detail=f"No avatar found with id '{avatar_id}' (or it has no "
+                   f"saved macros -- was it generated before this endpoint "
+                   f"existed?)."
+        )
+
+    item_dir = os.path.join(avatar_dir, kind)
+    os.makedirs(item_dir, exist_ok=True)
+    cache_path = os.path.join(item_dir, f"{item_name}.glb")
+    if os.path.exists(cache_path):
+        return FileResponse(
+            path=cache_path,
+            filename=f"{avatar_id}_{item_name}.glb",
+            media_type="model/gltf-binary",
+        )
+
+    with open(macros_path) as f:
+        macros = json.load(f)
+
+    cmd = [
+        "/opt/blender/blender", "-b", "-P", GENERATOR_CORE_PATH, "--",
+        "human_base_meshes_bundle.blend", "/dev/null", cache_path,
+        json.dumps(macros), flag, item_name,
+    ]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, env=env)
+    print(f"### Blender {kind}-fit output for avatar {avatar_id}, "
+          f"item '{item_name}' (returncode={result.returncode}) ###")
+    print(result.stdout)
+    print(f"### end Blender {kind}-fit output ###")
+
+    if result.returncode != 0:
+        if os.path.exists(cache_path):
+            os.remove(cache_path)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Blender crash while fitting {kind}! Logs: {result.stdout}"
+        )
+    if not os.path.exists(cache_path):
+        raise HTTPException(
+            status_code=500,
+            detail=f"Blender finished but no {kind} file found at "
+                   f"{cache_path}. Logs: {result.stdout}"
+        )
+    return FileResponse(
+        path=cache_path,
+        filename=f"{avatar_id}_{item_name}.glb",
+        media_type="model/gltf-binary",
+    )
+
+
+@app.get("/v1/avatar/{avatar_id}/shoes/{shoes_name}")
+async def get_avatar_shoes(avatar_id: str, shoes_name: str):
+    """Separate shoes wearable, e.g. shoes01, toigo_ankle_boots_male.
+    Shoes live in the 'clothes' asset pack; the separate route/cache is
+    what lets the app swap shoes without refitting the outfit."""
+    return _fit_wearable(avatar_id, shoes_name, "shoes", "--shoes-fit")
+
+
+@app.get("/v1/avatar/{avatar_id}/glasses/{glasses_name}")
+async def get_avatar_glasses(avatar_id: str, glasses_name: str):
+    """Separate procedural glasses wearable, skinned to the Head joint.
+    glasses_name is a style: rectangular_black (default look),
+    rectangular_brown, rectangular_red, round_black, round_tortoise,
+    sunglasses_black."""
+    if glasses_name not in GLASSES_STYLES:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown glasses style '{glasses_name}'. "
+                   f"Available: {', '.join(GLASSES_STYLES)}"
+        )
+    return _fit_wearable(avatar_id, glasses_name, "glasses", "--glasses-fit")
+
+
+@app.get("/v1/wearables")
+async def list_wearables():
+    """Catalog of swappable wearable names per category, for app menus.
+    Hair/clothing/shoes names come from the installed MPFB asset packs
+    (MPFB_ASSET_ROOT, default /opt/mpfb-assets); glasses are procedural
+    styles. Shoes are the shoe/boot entries of the clothes pack."""
+    root = os.environ.get("MPFB_ASSET_ROOT", "/opt/mpfb-assets")
+
+    def names(subdir, keep=None):
+        path = os.path.join(root, subdir)
+        if not os.path.isdir(path):
+            return []
+        out = sorted(d for d in os.listdir(path)
+                     if os.path.isdir(os.path.join(path, d)))
+        return [n for n in out if keep(n)] if keep else out
+
+    shoe_like = lambda n: "shoe" in n or "boot" in n or "flat" in n
+    return {
+        "hair": names("hair"),
+        "clothing": names("clothes", lambda n: not shoe_like(n)),
+        "shoes": names("clothes", shoe_like),
+        "glasses": GLASSES_STYLES,
+    }

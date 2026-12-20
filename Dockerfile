@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y \
     libgles2-mesa \
     libglib2.0-0 \
     curl xz-utils python3 python3-pip libxrender1 libxi6 libgconf-2-4 \
-    libxxf86vm1 libxfixes3 libgl1-mesa-glx libglu1-mesa libegl1 \
+    libxxf86vm1 libxfixes3 libgl1-mesa-glx libglu1-mesa libegl1 libgles2 \
     libxkbcommon0 libsm6 libice6 git zip unzip && rm -rf /var/lib/apt/lists/*
 # 2. Install Blender 5.1.2
 WORKDIR /opt
@@ -78,19 +78,54 @@ RUN MPFB_DATA_DIR=$(find /root/.config/blender -type d -path "*/mpfb/data" | hea
     && unzip -o /tmp/faceunits01.zip -d "$MPFB_DATA_DIR/" \
     && find "$MPFB_DATA_DIR" -iname "viseme_*" | head -5
 
-# double in diffrent dir
-RUN echo "[INFO] Found MPFB data directory: $MPFB_DATA_DIR" \
-    && mkdir -p "$MPFB_DATA_DIR/targets" \
-    && unzip -o /tmp/visemes02.zip -d "$MPFB_DATA_DIR/targets/" \
-    && unzip -o /tmp/faceunits01.zip -d "$MPFB_DATA_DIR/targets/" 
-
-# Ensure visemes are present in the asset root targets directory
+# 4. Download the MakeHuman Community CC0 asset packs into the asset
+#    root at build time.
+#
+#    FIX (2026-12-10): this used to copy mpfb-assets/clothes|hair|skins/
+#    from the build context, but that folder is NOT in the repo/zip, so
+#    a clean `docker build` failed at the copy step. The packs are now
+#    downloaded from files.makehumancommunity.org instead (all URLs
+#    HEAD-checked 2026-12-10; sizes match the locally used copies).
+#    Every pack zip contains its category folder at the top level
+#    (clothes/, hair/, skins/, packs/, ...), so unzipping into
+#    /opt/mpfb-assets reproduces the known-working local layout:
+#      makehuman_system_assets  clothes/hair/skins/eyes/teeth/...
+#      shirts01/dress01/pants01/shoes01  extra clothes/ entries
+#        (dress01 includes toigo_halter_dress_with_fluted_skirt)
+#    The functional packs keep the layout generator_core.py searches:
+#      visemes02   -> targets/visemes/   (15 viseme .target files,
+#                                         found via rglob)
+#      faceunits01 -> targets/           (targets/targets/faceunits/,
+#                                         incl. eyeBlinkLeft/Right)
+#    This block sits ABOVE the CACHEBUST line on purpose: ~460 MB of
+#    downloads that rarely change should stay in the Docker layer cache.
+ENV MPFB_ASSET_ROOT=/opt/mpfb-assets
 RUN mkdir -p /opt/mpfb-assets/targets/visemes \
-    && curl -L -o /tmp/visemes02.zip https://files.makehumancommunity.org/functional/visemes02.zip \
-    && unzip -o /tmp/visemes02.zip -d /opt/mpfb-assets/targets/visemes/ \
+    && for pack in makehuman_system_assets/makehuman_system_assets_cc0 \
+                   shirts01/shirts01_cc0 \
+                   dress01/dress01_cc0 \
+                   pants01/pants01_cc0 \
+                   shoes01/shoes01_cc0; do \
+         echo "[INFO] Downloading asset pack: $pack"; \
+         curl -fL -o /tmp/pack.zip \
+           "https://files.makehumancommunity.org/asset_packs/$pack.zip" \
+         && unzip -o -q /tmp/pack.zip -d /opt/mpfb-assets/ \
+         && rm -f /tmp/pack.zip || exit 1; \
+       done \
+    && curl -fL -o /tmp/visemes02.zip \
+         https://files.makehumancommunity.org/functional/visemes02.zip \
+    && unzip -o -q /tmp/visemes02.zip -d /opt/mpfb-assets/targets/visemes/ \
+    && curl -fL -o /tmp/faceunits01.zip \
+         https://files.makehumancommunity.org/functional/faceunits01.zip \
+    && unzip -o -q /tmp/faceunits01.zip -d /opt/mpfb-assets/targets/ \
     && rm -f /tmp/visemes02.zip /tmp/faceunits01.zip /tmp/mpfb2.zip /tmp/install_mpfb.py \
-    && find "$MPFB_DATA_DIR/targets" -iname "viseme_*" | head -5
-
+    && test -d /opt/mpfb-assets/clothes/toigo_halter_dress_with_fluted_skirt \
+    && test -d /opt/mpfb-assets/hair/ponytail01 \
+    && test -d /opt/mpfb-assets/skins/middleage_african_female \
+    && test -f /opt/mpfb-assets/targets/visemes/targets/visemes/viseme_aa.target \
+    && test -f /opt/mpfb-assets/targets/targets/faceunits/eyeBlinkLeft.target \
+    && echo "[INFO] Asset packs installed:" \
+    && ls /opt/mpfb-assets/
 
 # 6. Python application setup
 WORKDIR /app
@@ -119,14 +154,5 @@ ARG CACHEBUST=1
 RUN echo "$CACHEBUST" > /dev/null
 COPY server.py generator_core.py ./
 
-# Bake the CC0 clothing asset packs into the image at build time 
-RUN mkdir -p /opt/mpfb-assets/clothes
-COPY mpfb-assets/clothes/ /opt/mpfb-assets/clothes/
-# (or download+unzip the asset pack zips here instead of COPY, if you'd
-# rather not vendor them in your repo)
-RUN mkdir -p /opt/mpfb-assets/hair
-COPY mpfb-assets/hair/ /opt/mpfb-assets/hair/
-RUN mkdir -p /opt/mpfb-assets/skins
-COPY mpfb-assets/skins/ /opt/mpfb-assets/skins/
 EXPOSE 8090
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8090"]

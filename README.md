@@ -1,4 +1,4 @@
-# Yvonta - Body Factory
+# Yvonta - Womb
 
 Your next life begins with an upload. 
 
@@ -18,7 +18,7 @@ Since the application is fully containerized, you do not need to install Blender
 ```
 
 2. **Build the Docker container:**
-This step pulls the base image, installs Python dependencies, downloads Blender, and configures the MPFB2 plugin.
+This step pulls the base image, installs Python dependencies, downloads Blender, and configures the MPFB2 plugin. It also downloads the MakeHuman Community CC0 asset packs (system assets + shirts01/dress01/pants01/shoes01 + visemes02/faceunits01, ~460 MB total) into `/opt/mpfb-assets` in the image, so no local `mpfb-assets/` folder is needed; the first build therefore needs internet and takes a while, later builds reuse the cached layer.
 ```bash
 docker build -t yvonta-body-factory .
 
@@ -86,3 +86,42 @@ Yvonta is an initiative dedicated to the architectures of digital afterlife, AI 
 This project is licensed under the **CC0 1.0 Universal (CC0 1.0) Public Domain Dedication**.
 
 You can copy, modify, distribute, and perform the work, even for commercial purposes, all without asking permission.
+
+### 3. Swap wearables (hair / clothing / shoes / glasses)
+
+Every wearable is a **separate GLB** fitted to the avatar's stored
+macros and cached per avatar, sharing the avatar's 31-joint skeleton
+and bind pose. Load `avatar.glb` once in your app, then swap only the
+wearable GLB to change hair, outfit, shoes or glasses.
+
+```bash
+# Catalog of available names per category (for app menus)
+curl -s "http://localhost:8090/v1/wearables"
+
+curl -sS -o hair.glb    "http://localhost:8090/v1/avatar/<ID>/hair/ponytail01"
+curl -sS -o outfit.glb  "http://localhost:8090/v1/avatar/<ID>/clothing/male_casualsuit01"
+curl -sS -o shoes.glb   "http://localhost:8090/v1/avatar/<ID>/shoes/toigo_ankle_boots_male"
+curl -sS -o glasses.glb "http://localhost:8090/v1/avatar/<ID>/glasses/rectangular_black"
+```
+
+First request per (avatar, item) runs Blender; repeats are served
+from cache (`<AVATAR_STORAGE_DIR>/<avatar_id>/<kind>/<item>.glb`).
+
+Available names depend on the installed MakeHuman Community asset
+packs; `GET /v1/wearables` lists what is actually installed.
+Examples from the current packs:
+
+- **Hair:** `afro01 bob01 bob02 braid01 long01 ponytail01 short01
+  short02 short03 short04`
+- **Shoes:** `shoes01`–`shoes06`, `toigo_ankle_boots_male`,
+  `toigo_ankle_boots_female`, `toigo_ballet_flats`, `toigo_flats`,
+  `culturalibre_male_boots`, hero/heroine boots, `toigo_stiletto_booties`
+- **Glasses** (procedural, skinned to the Head joint):
+  `rectangular_black rectangular_brown rectangular_red round_black
+  round_tortoise sunglasses_black`
+- **Clothing:** suits, dresses (incl.
+  `toigo_halter_dress_with_fluted_skirt`), t-shirts, pants, etc.
+
+Generator equivalents (headless, no server):
+`--hair-fit NAME`, `--clothing-fit NAME`, `--shoes-fit NAME`,
+`--glasses-fit STYLE`.
